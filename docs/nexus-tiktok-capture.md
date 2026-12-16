@@ -174,7 +174,7 @@ editing the Markdown alone does not change live routing.
 
 ## Download and reply extension — 2026-10-19
 
-Owner-approved behavior: `скачай`, `пришли`, `download`, `send` select a temporary
+The default codes `скачай`, `пришли`, `download`, `send` and `share` select a temporary
 download and video-only reply. Normalize the entire non-URL text by removing
 whitespace and lowercasing. Ordinary notes do not match by substring. Codes may
 appear before/after a single URL, on the same or later lines. Nexus private

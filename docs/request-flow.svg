@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="160" viewBox="0 0 960 160" role="img" aria-labelledby="title desc">
+  <title id="title">Outbound requests in Lisa</title>
+  <desc id="desc">The admin panel and HTTP clients call the gateway. RabbitMQ carries requests to the Telegram worker and Discord shards.</desc>
+  <style>
+    .bg { fill: #f6f6fc }
+    .line { stroke: #9392b7 }
+    .icon { stroke: #6044b1 }
+    .label { fill: #191931 }
+    .detail { fill: #52536b }
+    @media (max-width: 570px) {
+      .label { font-size: 34px; transform: translateY(25px) }
+      .detail { display: none }
+    }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #101225 }
+      .line { stroke: #797ca4 }
+      .icon { stroke: #bba7ff }
+      .label { fill: #f6f6ff }
+      .detail { fill: #bebfd6 }
+    }
+  </style>
+  <rect class="bg" width="960" height="160" rx="14"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g class="line" stroke-width="1.7">
+      <path d="M165 47h150m-7-6 7 6-7 6"/>
+      <path d="M405 47h150m-7-6 7 6-7 6"/>
+      <path d="M645 47h150m-7-6 7 6-7 6"/>
+    </g>
+    <g class="icon" stroke-width="2.6">
+      <g transform="translate(120 47)">
+        <rect x="-20" y="-16" width="40" height="32" rx="5"/>
+        <path d="m-10-6 7 6-7 6m12 0h9"/>
+      </g>
+      <g transform="translate(360 47)">
+        <path d="M-8-18h-8a3 3 0 0 0-3 3v30a3 3 0 0 0 3 3h8M8-18h8a3 3 0 0 1 3 3v30a3 3 0 0 1-3 3H8M-9 0H9M2-7l7 7-7 7"/>
+      </g>
+      <g transform="translate(600 47)">
+        <path d="M-21-9 0-20 21-9 0 2ZM-21 0 0 11 21 0m-42 9 21 11L21 9"/>
+      </g>
+      <g transform="translate(840 47)">
+        <path d="M-14 8h-2a5 5 0 0 1-5-5v-15a5 5 0 0 1 5-5H7a5 5 0 0 1 5 5V3a5 5 0 0 1-5 5H-4l-10 8Z"/>
+        <path d="M20-5V9a5 5 0 0 1-5 5h-1v7l-9-7H1M-12-5H3"/>
+      </g>
+    </g>
+  </g>
+  <g font-family="system-ui, sans-serif" text-anchor="middle">
+    <g class="label" font-size="22" font-weight="600">
+      <text x="120" y="101">Clients</text>
+      <text x="360" y="101">Gateway</text>
+      <text x="600" y="101">RabbitMQ</text>
+      <text x="840" y="101">Workers</text>
+    </g>
+    <g class="detail" font-size="17">
+      <text x="120" y="129">Admin panel &amp; apps</text>
+      <text x="360" y="129">HTTP API</text>
+      <text x="600" y="129">AMQP messaging</text>
+      <text x="840" y="129">Telegram &amp; Discord</text>
+    </g>
+  </g>
+</svg>

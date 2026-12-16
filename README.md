@@ -1,267 +1,223 @@
-# Lisa
+# ![Lisa](docs/lisa.webp)
 
-Lisa is a modular Telegram and Discord bot with a web admin panel, message
-publishing, OpenAI chat and image commands, and a durable queue for Nexus tasks.
+**Lisa is a self-hosted CMS and automation platform for Telegram and Discord.** Editors publish from a web panel,
+community members use chat commands, and external services send notifications or process tasks through a versioned HTTP
+API.
 
-- [Admin panel](https://lisa.zero-team.pro)
-- [Project context and Nexus planning hub](PROJECT_CONTEXT.md)
-- [Bot services](bot/README.md) and [admin development](admin/README.md)
+[Admin](https://lisa.zero-team.pro) · [Status](https://lisa.zero-team.pro/status) · [Architecture](#architecture) ·
+[API](#http-api) · [Setup](#development)
+
+## What Lisa does
+
+- **Publish to Telegram.** Draft and edit formatted posts in the browser, link chats and channels, and publish to a
+  selected destination. Lisa splits long posts while preserving links and text formatting.
+- **Manage Discord communities.** Browse servers, sync channels, assign administrators and configure modules and command
+  prefixes per server.
+- **Track group activity.** Show Telegram members their activity stats, display leaderboards and run giveaways with
+  automatic prize delivery.
+- **Connect other services.** Send build results, monitoring alerts or scheduled reports to a specific Telegram chat
+  with a single HTTP request.
+- **Process private tasks.** Attach documents to a task, receive generated files, continue a session by reply or
+  schedule a reminder through the optional [Nexus integration](#private-tasks).
+- **Add AI commands.** Enable the optional [OpenAI module](docs/openai-support.md) for Telegram chat, image inputs and
+  image generation. Lisa tracks usage and balances separately from Nexus.
 
 ## Architecture
 
-The diagram source lives here in Markdown. GitHub renders Mermaid automatically;
-edit this block when the service topology changes. No image generator, API key,
-or separate binary image is required.
+Lisa runs a TypeScript gateway and separate worker processes. The React admin panel and external services call the
+gateway over HTTP. Telegram and Discord workers maintain their own connections to the messaging platforms, so incoming
+commands go directly to the relevant worker.
 
 ```mermaid
 flowchart TB
-  user[User] <--> admin[React admin panel]
-  admin <-->|HTTP API| gateway[Gateway]
-  subgraph workers[Bot workers]
-    telegram[Telegram worker]
-    discord[Discord shards]
-    vm[Optional VM worker]
-  end
-  gateway <-->|AMQP RPC and heartbeats| rabbit[RabbitMQ]
-  rabbit <--> telegram
-  rabbit <--> discord
-  rabbit <--> vm
-  telegram <--> tg[Telegram API]
-  discord <--> dc[Discord API]
-  gateway --> db[(PostgreSQL)]
-  telegram --> db
-  discord --> db
-  gateway --> redis[(Redis)]
-  telegram --> redis
-  discord --> redis
-  telegram --> s3[S3 object storage]
-  discord --> s3
-  telegram --> openai[OpenAI API - optional]
-  nexus[External Nexus worker] <-->|Task API - globalAdmin only| gateway
+    panel("Admin panel<br/>React + Vite") <--> api
+    apps("Service clients<br/>/notify/v1") <--> api
+    nexus("Nexus worker<br/>/tasks/v1") <--> api
+
+    api("HTTP gateway<br/>Express") <--> files[("Private files")]
+    api <--> data[("PostgreSQL + Redis")]
+    api <--> mq("RabbitMQ<br/>RPC + heartbeats")
+
+    files <--> tg("Telegram worker")
+    data <--> tg
+    data <--> dc("Discord shards")
+    mq <--> tg
+    mq <--> dc
+    mq <--> vm("VM worker<br/>Optional")
+
+    tg <--> telegram("Telegram API")
+    tg <--> assets[("S3 assets")]
+    tg --> ai("OpenAI API")
+    dc <--> discord("Discord API")
+    vm --> docker("Docker Engine")
+
+    classDef entry fill:#eae6ff,stroke:#9280dc,color:#282053
+    classDef core fill:#493592,stroke:#8974e2,color:#fff,stroke-width:2px
+    classDef worker fill:#dfecff,stroke:#729ddd,color:#173961
+    classDef storage fill:#d8f5ee,stroke:#59b09d,color:#144e44
+    classDef external fill:#edf0f7,stroke:#9caac2,color:#2c3c54
+    class panel,apps,nexus entry
+    class api,mq core
+    class tg,dc,vm worker
+    class data,files,assets storage
+    class telegram,discord,ai,docker external
 ```
 
-PostgreSQL stores CMS data, identities, AI usage and balances, and the durable
-Nexus queue, attempts, audit, and notification outbox. Redis handles transient
-state and one-time authentication/link tokens. RabbitMQ carries service requests
-and heartbeats; it does not replace the durable task queue in PostgreSQL.
-S3 stores uploaded assets. The optional VM worker manages Docker-based services.
-Ingress and TLS are managed outside Lisa's Compose stack.
+**RabbitMQ** carries live requests, replies and worker heartbeats. **PostgreSQL** stores articles, linked identities,
+server settings, task attempts and pending deliveries. **Redis** holds short-lived state such as one-time account
+linking tokens.
 
-## Commands and message formatting
+The gateway and Telegram worker share a private volume for task files. Lisa uses S3-compatible storage for assets such
+as avatars and giveaway prizes. The optional VM worker manages Docker services on its host.
 
-Use `/help` and `/ls` in Telegram, or `-help` and `-ls` in Discord (with the configured server prefix), to inspect
-commands available on that transport. Modules determine command availability;
-OpenAI commands are currently registered for Telegram only.
+[Service architecture](docs/architecture.md) · [Compose topology](docker-compose.yml) ·
+[Database migrations](bot/README.md#migrations)
 
-| Telegram command                          | Purpose                                                                     |
-| ----------------------------------------- | --------------------------------------------------------------------------- |
-| `/ai <request>`                           | OpenAI chat; `Lisa <request>` and `Лиза <request>` also work                |
-| Reply to an AI answer                     | Continue with the immediately preceding answer as context                   |
-| `/img <prompt>`                           | Generate one PNG image                                                      |
-| `/aiBalance`                              | Show Lisa's internal AI balance                                             |
-| `/mode lisa`, `/mode nexus`, `/mode exit` | Enable or leave conversational mode                                         |
-| `/nexus <task>`                           | Submit a task to the external Nexus worker; private linked globalAdmin only |
+## How Lisa handles requests
 
-`/ai` can include a text document up to 100,000 bytes; with a document its answer
-is returned as a Markdown file. Image attachments are passed as vision inputs.
-Chat history is limited to the replied-to answer, rather than a full stored conversation.
+### Publishing a Telegram article
 
-The OpenAI module is maintained as an optional integration. It uses GPT-6 Sol
-for chat, GPT-6 Luna for tool selection, and GPT Image 2.5 Flare for `/img`.
-See [OpenAI support and offline validation](docs/openai-support.md) for compatibility,
-billing, configuration, and limitations. Nexus runs independently of this OpenAI
-API key and balance.
+1. An editor writes a post in the [Slate editor](admin/src/features/TelegramPostForm) and selects a linked channel. Lisa
+   saves the title, structured content and destination in PostgreSQL.
+2. On publish, the [gateway](bot/src/api/telegram.ts) checks that the editor owns the article and passes its ID through
+   RabbitMQ.
+3. The [Telegram worker](bot/src/modules/cms/commands/sendMessage.ts) loads the article and converts the editor's
+   content into plain text and native Telegram formatting entities.
+4. The gateway saves the first Telegram message ID on the article and returns it to the editor.
 
-Markdown, CMS Slate content, and incoming Telegram entities are normalized into
-one message document. Telegram uses native entities; Discord uses its own
-Markdown renderer. See [message formatting](docs/message-formatting.md) and
-[the development acceptance checklist](docs/message-formatting-dev-check.md).
+The shared [message layer](docs/message-formatting.md) turns Slate, Markdown and Telegram entities into a common
+document. It renders native entities for Telegram and escaped Markdown for Discord, splitting long replies at each
+platform's limit. For example, if Telegram rejects formatting in the third part of a post, Lisa can retry that part as
+plain text without resending the first two.
 
-## Legacy GI rater usage (Discord)
+### Loading a Discord server list
 
-```text
--rate <image/url> [lvl=<level>] [<stat>=<weight> ...]
+A Discord shard handles a subset of servers. When an administrator opens the panel, the
+[server API](bot/src/api/server.ts) first looks up their server assignments in PostgreSQL. The
+[RabbitMQ bridge](bot/src/controllers/bridge.ts) broadcasts a request to the shards. The gateway merges live names,
+icons and member counts with saved server settings and returns one list.
+
+The default [Compose configuration](docker-compose.yml) starts one shard. The [Discord entry point](bot/src/cluster.ts)
+reads `SHARD_ID` and `SHARD_COUNT` so each shard can run in its own process.
+
+### Private tasks
+
+Nexus is an external worker that pulls jobs from Lisa. A linked `globalAdmin` can submit a task with `/nexus` in their
+configured private Telegram chat. For example, they can attach a document, request a summary and reply to the result to
+continue working in the same session.
+
+```mermaid
+flowchart LR
+    queued("Queued") -->|Claim| leased("Leased")
+    leased -->|Result| completed("Completed")
+    leased -->|Retry or expiry| queued
+    leased -->|Failure or limit| failed("Failed")
+
+    classDef waiting fill:#eae6ff,stroke:#9280dc,color:#282053
+    classDef active fill:#493592,stroke:#8974e2,color:#fff
+    classDef success fill:#d8f5ee,stroke:#59b09d,color:#144e44
+    classDef failure fill:#ffe8e5,stroke:#d78b84,color:#712f30
+    class queued waiting
+    class leased active
+    class completed success
+    class failed failure
 ```
 
-The bundled rater service is deprecated and commented out in Compose. These
-commands require a separately configured, reachable `RATER_HOST`.
+- **Intake.** Lisa saves the task and its attachment references in one transaction. After commit, PostgreSQL wakes any
+  gateway request waiting for that owner's tasks. The task stays queued if the worker is offline.
+- **Execution.** A worker claims a task for 45 minutes. If the lease expires or the worker requests a retry, Lisa can
+  requeue the task. Lisa allows three attempts in total and rejects stale results.
+- **Delivery.** For an ordinary task, Lisa saves the result and its pending Telegram reply together. If Telegram
+  delivery fails, Lisa can retry delivery without rerunning the task. An interrupted send can still produce a duplicate
+  message.
 
-### Default Weights
+[Task API](docs/nexus-task-api.md) · [Conversations](docs/nexus-conversations.md) ·
+[File transfers](docs/nexus-files.md) · [Reminders](docs/nexus-reminders.md)
 
-ATK%, DMG%, Crit - 1 \
-ATK, EM, Recharge - 0.5 \
-Everything else - 0
+## HTTP API
 
-### Options
+Lisa [versions each domain independently](docs/api-versioning.md). A new version of the notification API can ship while
+existing task clients continue to use `/tasks/v1`.
 
-#### Level
+- **Public status.** `GET /status/v1` returns a snapshot of the gateway, workers and dependencies.
+- **Service integrations.** `POST /notify/v1` sends plain text to the Telegram chat associated with the caller's bearer
+  token.
+- **Admin panel.** `GET /server/v1` lists the signed-in administrator's Discord servers.
+  `POST /telegram/v1/article/post` publishes a saved article after checking ownership.
+- **External workers.** `POST /tasks/v1/claim` reserves work for a linked private `globalAdmin` account. The worker
+  reports the outcome to `POST /tasks/v1/:id/result` with the attempt number and lease token.
 
-Compare to specified artifact level (defaults to parsed artifact level)
+### Send a notification
 
-```text
--rate lvl=20
+Enable the Telegram worker and map a bearer token to a chat in [`NOTIFY_TOKENS`](docs/development.md#notifications). Set
+`LISA_URL` to the gateway base URL and `LISA_TOKEN` to that token.
+
+```bash
+curl -fsS "$LISA_URL/notify/v1" \
+  --oauth2-bearer "$LISA_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Build 184 passed."}'
 ```
 
-#### Weights
+A successful response includes `isOk: true`, `messageId` and `chatId`.
 
-Set custom weights (valued between 0 and 1)
+## Modules and commands
 
-```text
--rate atk=1 er=0 atk%=0.5
-```
+The [module registry](bot/src/modules/index.ts) brings together chat commands, internal service operations and scheduled
+jobs. Each handler declares where it runs. For example, a giveaway uses a Telegram command for registration and a
+scheduled job for [prize delivery](bot/src/modules/giveaway/commands/giveawaySendCron.ts).
 
-\<stat> is any of HP, HP%, ATK, ATK%, ER (Recharge), EM, PHYS, CR (Crit Rate), CD (Crit Damage), ELEM (Elemental DMG%), Heal, DEF, DEF%
+| Platform                    | Examples                                                                            |
+| --------------------------- | ----------------------------------------------------------------------------------- |
+| Telegram and Discord        | `/ls` or `-ls` lists commands. `/ping` or `-ping` checks that Lisa responds.        |
+| Telegram and Discord        | `/rate KZT EUR` or `-rate KZT EUR` looks up the Mastercard conversion rate.         |
+| Telegram groups             | `/top` shows the chat leaderboard. `/stats` shows your activity.                    |
+| Discord servers             | `-help` lists help topics. `-config` shows server configuration options.            |
+| Telegram with OpenAI        | `/ai` accepts a question or a document. `/img` generates an image.                  |
+| Private Telegram with Nexus | `/mode nexus` routes ordinary messages to the worker. `/mode exit` leaves the mode. |
+
+Discord examples use `-` as the server prefix. See the [command guide](docs/development.md#commands) for configuration
+and optional integrations.
 
 ## Development
 
-If you need help or want to contribute, feel free to join [Discord Server](https://discord.gg/2rvxaQWj).
-
-Public machine-to-machine endpoints follow domain-scoped URL versioning. See
-the [HTTP API versioning standard](docs/api-versioning.md) before adding or
-changing an API contract.
-
-The frozen Telegram↔Lisa↔Nexus task queue contract is documented in
-[`docs/nexus-task-api.md`](docs/nexus-task-api.md). Telegram users submit with
-`/nexus <task text>` in a chat configured in `NOTIFY_TOKENS`; authenticated
-Nexus workers use `/tasks/v1`. `/mode nexus` accepts ordinary messages, and
-replying to a Nexus result continues its session. See
-[conversation behavior and dev checks](docs/nexus-conversations.md). Configure the same mapping on the gateway and
-Telegram service. The gateway recovers expired leases and retries persisted
-Telegram status notifications in the background. Telegram submission requires
-a linked `AdminUser` with role `globalAdmin` in their private chat; each task
-request is audited. Task API tokens must map to that same private globalAdmin
-identity, and every operation rechecks the database role.
-Workers can report per-attempt model/token/duration metadata, visible in Telegram
-results and through `GET /tasks/v1/:id`.
-
-## Service status
-
-The public service-status page is available at `/status` on the admin host. It
-refreshes automatically and does not require a Lisa administrator account.
-
-Its data comes from the public, read-only `GET /status/v1` gateway endpoint.
-The response reports the current state of the gateway, configured bot workers,
-PostgreSQL, Redis, RabbitMQ, and known external providers. Worker availability
-is determined from periodic RabbitMQ heartbeats. External provider checks are
-listed as `unknown` until an active check is implemented and do not affect the
-overall Lisa status.
-
-The endpoint deliberately omits internal addresses, configuration values, and
-raw error messages. An unversioned `/status` API route is not exposed.
-
-### Setup
+Use the [pinned Node.js release](.nvmrc), Corepack and Make. From a fresh checkout, run the unit and message tests
+without Docker or bot credentials. The example uses nvm.
 
 ```bash
-cp .env.example .env
-# Set STAGING=dev and use separate development credentials and data paths
-# Fill required .env values described below; OpenAI may be left empty
+nvm install
+corepack enable
 make setup
-make dev-up
+make test
 ```
 
-The repository pins Yarn 4.17.1 through the `packageManager` field in both
-projects. Use Corepack (`corepack enable`) instead of installing Yarn globally;
-Corepack will select the pinned version automatically. `make setup` installs
-both projects with immutable Yarn lockfiles.
+`make setup` installs the bot and admin projects with immutable Yarn lockfiles and enables the pre-commit formatting
+hook. For a running instance, follow the [Docker Compose setup](docs/development.md#run-the-stack) to configure
+credentials, data directories, networking and optional services.
 
-`make dev-up` starts the local Docker stack with RabbitMQ 3.13.4 Management.
-Local RabbitMQ credentials and a dedicated mutual-TLS CA, server certificate,
-and client certificate are generated on first use under the ignored
-`.local/rabbitmq` directory. They are never shared with production. RabbitMQ
-Management is available at <http://127.0.0.1:15672>; the generated username and
-password are stored in `.local/rabbitmq/compose.env`.
+### Repository guide
 
-```bash
-make dev-logs # follow Lisa and RabbitMQ logs
-make dev-down # stop the local stack
-```
+| Path                                                                    | Responsibility                                                |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------- |
+| [`admin/src`](admin/src)                                                | React pages, the publishing editor and server management      |
+| [`bot/src/api`](bot/src/api)                                            | Express routes, request validation and API versions           |
+| [`bot/src/controllers`](bot/src/controllers)                            | Platform clients, RabbitMQ messaging and worker dispatch      |
+| [`bot/src/modules`](bot/src/modules)                                    | Bot commands, scheduled jobs and internal operations          |
+| [`bot/src/messages`](bot/src/messages)                                  | Shared message model, input adapters and platform renderers   |
+| [`bot/src/services`](bot/src/services)                                  | Task coordination, file delivery, reminders and health checks |
+| [`bot/src/models`](bot/src/models) · [`migrations`](bot/src/migrations) | Sequelize models and versioned SQL schema changes             |
 
-Production deployments continue to use only `docker-compose.yml` and the
-production `RABBITMQ_URI`. The local RabbitMQ service and credentials exist only
-in `docker-compose.local.yml`.
+### Operations and releases
 
-`make setup` enables the repository-managed pre-commit hook. Before each
-commit, staged files are formatted with the same Prettier configuration used
-by VS Code. Tests and typechecks are not run automatically by Git hooks.
+- **Startup.** Compose waits for PostgreSQL to become healthy, then runs the migration service. The gateway and bot
+  workers start after migrations succeed.
+- **Monitoring.** The public [status page](https://lisa.zero-team.pro/status) reports service health and worker
+  heartbeats. The gateway, Telegram and VM processes expose Prometheus metrics at `/metrics`.
+- **Recovery.** Back up the [private file volume and PostgreSQL metadata](docs/nexus-files-operations.md) together so
+  restored tasks can retrieve their attachments.
+- **Delivery pipeline.** [Pull request CI](.github/workflows/ci.yml) checks formatting, types, tests and the gateway
+  image build. The [release workflow](.github/workflows/release.yml) runs the full bot checks inside the built image and
+  deploys the selected revision after verification.
 
-### Local checks
-
-```bash
-make format       # rewrite files with Prettier
-make test         # fast unit tests
-make check        # formatting + typecheck + unit tests
-make ci           # full bot CI check with coverage
-make docker-build # slow gateway image build used by release
-```
-
-Use `make test` during development, `make check` when you want a local quality gate, and
-`make ci docker-build` when changing dependencies, Docker configuration, or
-release-sensitive code. GitHub Actions runs the fast quality gate and Docker
-build for branches and pull requests; release publishes images only after the
-full check succeeds.
-
-### .env variables
-
-#### COMPOSE_PROFILES
-
-Leave only what you need.
-
-**admin** - Admin panel (React app) \
-**vm** - Optional Docker service worker \
-**monitor** - PostgreSQL diagnostics exporter \
-**telegram** - Telegram bot
-
-#### DISCORD_TOKEN, DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET
-
-Create application and bot for it on [Discord Developer Portal](https://discord.com/developers/applications).
-
-#### MAIN_CHANNEL_ID
-
-Discord channel id for system messages. Your bot should have privileges to send messages to this channel.
-
-#### Private Nexus TikTok capture
-
-After migration 7, a standalone first-line TikTok video URL in an authorized
-private `/nexus` request or `/mode nexus` automatically selects capture. No
-feature flag is required. Success and duplicates are silent; only errors are
-delivered. A compatible Mac worker downloads the video. Old workers leave capture
-jobs queued. The download-and-reply extension recognizes `скачай`, `пришли`,
-`download`, and `send` as the entire whitespace-insensitive non-URL text. It
-returns only the video, without saving a Nexus item or adding a caption. See
-[private TikTok capture](docs/nexus-tiktok-capture.md).
-
-#### NOTIFY_TOKENS
-
-Optional comma-separated `token:chatId` pairs for the public machine-to-machine
-`POST /notify/v1` endpoint. When unset, the endpoint rejects every request with
-`401`. The same mapping scopes `/tasks/v1` to one owning Telegram chat; no
-separate task token or chat ID request field is used. Messages are delivered as
-plain text through the Telegram service.
-
-```bash
-curl -X POST "https://${API_HOST}/notify/v1" \
-  -H "Authorization: Bearer <token>" \
-  -H 'Content-Type: application/json' \
-  -d '{"text":"Notification text","source":"nexus-automation"}'
-```
-
-#### OPENAI_API_KEY
-
-Optional. Leave unset or empty to disable paid OpenAI generation. Lisa can run
-without this key; `/ai` and `/img` require it and a positive internal balance. Lisa's internal
-AI balances do not represent the provider account balance or fund the OpenAI
-account. No model-list or generation request is made at startup.
-
-#### OCR_SPACE_API_KEY
-
-Optional, for the legacy artifact rater.
-Go to <https://ocr.space> and get an API key.
-
-#### RATER_HOST
-
-Leave default value for development.
-
-#### \*\_HOST and \*\_HOST_LE
-
-Host names used by deployments and admin build configuration. The external
-reverse proxy and TLS setup are not provisioned by this repository.
+[Backend guide](bot/README.md) · [Admin guide](admin/README.md) · [Local configuration](docs/development.md) ·
+[Project context](PROJECT_CONTEXT.md)
